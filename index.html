@@ -112,6 +112,9 @@
       text-align: center;
       padding: 10px 0 4px;
     }
+    .timer.finished {
+      color: var(--ok);
+    }
     .progress {
       width: 100%;
       height: 14px;
@@ -156,9 +159,6 @@
     }
     button.ghost {
       background: transparent;
-    }
-    button.warn {
-      background: linear-gradient(180deg, #813548, #652938);
     }
     .section {
       margin-top: 12px;
@@ -329,6 +329,9 @@
     let remaining = stages[0].seconds;
     let timerId = null;
     let running = false;
+    let audioCtx = null;
+    let audioArmed = false;
+    let stageFinished = false;
 
     function formatTime(totalSeconds) {
       const mins = Math.floor(totalSeconds / 60);
@@ -367,11 +370,20 @@
       els.stageTitle.textContent = stage.title;
       els.stagePrompt.textContent = stage.prompt;
       els.timerDisplay.textContent = formatTime(remaining);
+      els.timerDisplay.classList.toggle('finished', stageFinished || remaining <= 0);
       els.stageSelect.value = String(currentStage);
       const elapsed = stage.seconds - remaining;
       const pct = Math.max(0, Math.min(100, (elapsed / stage.seconds) * 100));
       els.progressBar.style.width = `${pct}%`;
-      els.startPauseBtn.textContent = running ? 'Pause' : 'Start';
+
+      if (running) {
+        els.startPauseBtn.textContent = 'Pause';
+      } else if (remaining <= 0 || stageFinished) {
+        els.startPauseBtn.textContent = currentStage < stages.length - 1 ? 'Next stage' : 'Finished';
+      } else {
+        els.startPauseBtn.textContent = 'Start';
+      }
+
       document.title = `${stage.title} · ${formatTime(remaining)}`;
     }
 
@@ -382,21 +394,44 @@
       updateUI();
     }
 
+    async function armAudio() {
+      try {
+        if (!audioCtx) {
+          audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        if (audioCtx.state === 'suspended') {
+          await audioCtx.resume();
+        }
+
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = 660;
+        gain.gain.value = 0.0001;
+        osc.connect(gain).connect(audioCtx.destination);
+        osc.start();
+        osc.stop(audioCtx.currentTime + 0.01);
+        audioArmed = true;
+      } catch (e) {
+        console.log('Audio arm failed', e);
+      }
+    }
+
     function beep() {
       if (!els.soundToggle.checked) return;
+      if (!audioCtx || !audioArmed) return;
       try {
-        const ctx = new (window.AudioContext || window.webkitAudioContext)();
         const notes = [880, 660, 880];
-        let start = ctx.currentTime;
+        let start = audioCtx.currentTime;
         notes.forEach((freq, i) => {
-          const osc = ctx.createOscillator();
-          const gain = ctx.createGain();
+          const osc = audioCtx.createOscillator();
+          const gain = audioCtx.createGain();
           osc.type = 'sine';
           osc.frequency.value = freq;
           gain.gain.setValueAtTime(0.001, start + i * 0.18);
           gain.gain.exponentialRampToValueAtTime(0.15, start + i * 0.18 + 0.02);
           gain.gain.exponentialRampToValueAtTime(0.001, start + i * 0.18 + 0.14);
-          osc.connect(gain).connect(ctx.destination);
+          osc.connect(gain).connect(audioCtx.destination);
           osc.start(start + i * 0.18);
           osc.stop(start + i * 0.18 + 0.16);
         });
@@ -408,6 +443,7 @@
     function goToStage(index, resetRunning = true) {
       currentStage = Math.max(0, Math.min(stages.length - 1, index));
       remaining = stages[currentStage].seconds;
+      stageFinished = false;
       if (resetRunning) stopTimer();
       updateUI();
     }
@@ -418,7 +454,19 @@
         if (autoStart) startTimer();
       } else {
         stopTimer();
+        stageFinished = true;
+        updateUI();
         alert('Session complete. Nicely done.');
+      }
+    }
+
+    function finishStage() {
+      remaining = 0;
+      stageFinished = true;
+      stopTimer();
+      beep();
+      if (els.autoToggle.checked) {
+        setTimeout(() => nextStage(true), 500);
       }
     }
 
@@ -428,38 +476,70 @@
         updateUI();
       }
       if (remaining <= 0) {
-        stopTimer();
-        beep();
-        if (els.autoToggle.checked) {
-          setTimeout(() => nextStage(true), 400);
-        }
+        finishStage();
       }
     }
 
     function startTimer() {
-      if (running) return;
+      if (running || remaining <= 0) return;
+      stageFinished = false;
       running = true;
       timerId = setInterval(tick, 1000);
       updateUI();
     }
 
-    function toggleStartPause() {
+    async function handleStartPause() {
+      await armAudio();
+
       if (running) {
         stopTimer();
-      } else {
-        startTimer();
+        return;
       }
+
+      if (remaining <= 0 || stageFinished) {
+        nextStage(false);
+        return;
+      }
+
+      startTimer();
     }
 
-    els.startPauseBtn.addEventListener('click', toggleStartPause);
-    els.restartBtn.addEventListener('click', () => {
+    els.startPauseBtn.addEventListener('click', handleStartPause);
+
+    els.restartBtn.addEventListener('click', async () => {
+      await armAudio();
       remaining = stages[currentStage].seconds;
+      stageFinished = false;
       stopTimer();
       updateUI();
     });
-    els.nextBtn.addEventListener('click', () => nextStage(false));
-    els.prevBtn.addEventListener('click', () => goToStage(currentStage - 1, true));
-    els.stageSelect.addEventListener('change', (e) => goToStage(Number(e.target.value), true));
+
+    els.nextBtn.addEventListener('click', async () => {
+      await armAudio();
+      nextStage(false);
+    });
+
+    els.prevBtn.addEventListener('click', async () => {
+      await armAudio();
+      goToStage(currentStage - 1, true);
+    });
+
+    els.stageSelect.addEventListener('change', async (e) => {
+      await armAudio();
+      goToStage(Number(e.target.value), true);
+    });
+
+    els.soundToggle.addEventListener('change', async () => {
+      if (els.soundToggle.checked) {
+        await armAudio();
+      }
+    });
+
+    document.addEventListener('visibilitychange', async () => {
+      if (!document.hidden && els.soundToggle.checked) {
+        await armAudio();
+      }
+    });
 
     els.sessionTotal.textContent = totalSessionText();
     populateSelect();
